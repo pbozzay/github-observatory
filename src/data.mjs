@@ -7,6 +7,9 @@ const DAY = 86_400_000;
 const MAX_BYTES = 8 * 1024 * 1024;
 const TIMEOUT_MS = 15_000;
 const ACTIVE = new Set();
+// Home's interaction-focused subset; filter before pagination, never in the UI.
+export const RECENT_ACTIVITY_TYPES = Object.freeze(['commits', 'merged_prs', 'pushes', 'issues', 'issue_comment',
+  'pull_requests', 'pull_request_review', 'pull_request_review_comment', 'discussion', 'discussion_comment', 'commit_comment']);
 const DEFINITIONS = {
   stars: ['Stars', 'balance', 'stars', 'GitHub repository metadata'],
   forks: ['Forks', 'balance', 'forks', 'GitHub repository metadata'],
@@ -469,7 +472,7 @@ export async function createObservatory({ dbPath, token = '', fetchImpl = global
     if (!['all', 'public', 'private'].includes(visibility)) throw safe('Invalid visibility.');
     if (typeof search !== 'string' || search.length > 200 || /[\u0000-\u001f\u007f-\u009f]/.test(search)) throw safe('Invalid search.');
     if (archived !== undefined && ![true, false, 'true', 'false'].includes(archived)) throw safe('Invalid archive filter.');
-    if (type !== undefined && type !== 'commits') throw safe('Invalid activity type.');
+    if (type !== undefined && !['commits', 'recent'].includes(type)) throw safe('Invalid activity type.');
     const params = [], clauses = ['repositories.paused=0'];
     if (visibility !== 'all') { clauses.push('repositories.visibility=?'); params.push(visibility); }
     if (archived !== undefined) { clauses.push('repositories.archived=?'); params.push(Number(archived === true || archived === 'true')); }
@@ -482,7 +485,11 @@ export async function createObservatory({ dbPath, token = '', fetchImpl = global
     const repositoryScope = clauses.join(' AND '), repositoryParams = [...params];
     clauses.push('a.day<=?'); params.push(isoDay(clock()));
     if (String(range) !== 'all') { clauses.push('a.day>=?'); params.push(dateWindow(range).start); }
-    if (type !== undefined) { clauses.push('a.type=?'); params.push(type); }
+    if (type === 'recent') {
+      clauses.push(`a.type IN (${RECENT_ACTIVITY_TYPES.map(() => '?').join(',')})`);
+      params.push(...RECENT_ACTIVITY_TYPES);
+      clauses.push('(a.occurred_at IS NULL OR a.occurred_at<=?)'); params.push(clock().toISOString());
+    } else if (type !== undefined) { clauses.push('a.type=?'); params.push(type); }
     const scope = `FROM activity_records a JOIN repositories ON repositories.id=a.repo_id WHERE ${clauses.join(' AND ')}`;
     const total = db.prepare(`SELECT COUNT(*) AS count ${scope}`).get(...params).count;
     const records = db.prepare(`SELECT a.*,repositories.owner,repositories.name ${scope} ORDER BY COALESCE(a.occurred_at,a.day) DESC,a.id LIMIT ? OFFSET ?`).all(...params, limit, offset).map(eventRecord);
@@ -497,6 +504,27 @@ export async function createObservatory({ dbPath, token = '', fetchImpl = global
       result.updatedAt = observed.length && observed.every(Boolean) ? observed.sort()[0] : null;
       result.coverage = { complete: false, label: 'Retained default-branch commits across active watches, including your own; not full GitHub history. Collection limits, permissions and gaps may omit commits.' +
         (result.status === 'partial' ? ' Commit collection is unavailable or incomplete for some watches; retained items may be stale.' : '') };
+    }
+    if (type === 'recent') {
+      // Every relevant source on every scoped watch matters, including watches
+      // without rows. An Events success cannot establish commit/PR freshness.
+      result.sources = Object.fromEntries(['commits', 'merged_prs', 'activity'].map(metric => {
+        const rows = db.prepare(`SELECT runs.status,runs.last_success,runs.last_attempt FROM repositories
+          LEFT JOIN runs ON runs.repo_id=repositories.id AND runs.metric=? WHERE ${repositoryScope}`).all(metric, ...repositoryParams);
+        const observed = rows.map(row => {
+          const value = timestamp(metric === 'commits' && row.status === 'empty_repository' ? row.last_attempt : row.last_success);
+          return value && value <= clock().toISOString() ? value : null;
+        });
+        return [metric, {
+          status: rows.every((row, i) => (row.status === 'ok' || metric === 'commits' && row.status === 'empty_repository') && observed[i]) ? 'ready' : 'partial',
+          updatedAt: observed.length && observed.every(Boolean) ? observed.sort()[0] : null,
+        }];
+      }));
+      const sources = Object.values(result.sources), observed = sources.map(source => source.updatedAt);
+      result.status = sources.every(source => source.status === 'ready') ? 'ready' : 'partial';
+      result.updatedAt = observed.every(Boolean) ? observed.sort()[0] : null;
+      result.coverage = { complete: false, label: 'Retained interactions, pushes and default-branch commits across all active Observatory watches, including your own. Not synced GitHub subscriptions or a complete audit log. GitHub Events is capped at 300 events / 30 days and may lag 30 seconds–6 hours; permissions, polling gaps and collection limits can omit activity.' +
+        (result.status === 'partial' ? ' Some sources are unavailable or incomplete; retained items may be stale.' : '') };
     }
     return result;
   }

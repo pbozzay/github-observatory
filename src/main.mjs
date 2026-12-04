@@ -15,9 +15,10 @@ const root=resolve(fileURLToPath(new URL('../',import.meta.url)));
 const publicOrigin=process.env.OBSERVATORY_PUBLIC_ORIGIN;
 const proxyKey=process.env.OBSERVATORY_PROXY_KEY_FILE?await readSecretFile(process.env.OBSERVATORY_PROXY_KEY_FILE):undefined;
 const homeToken=process.env.OBSERVATORY_HOME_TOKEN_FILE?await readSecretFile(process.env.OBSERVATORY_HOME_TOKEN_FILE):undefined;
+const homeActionOrigin=process.env.OBSERVATORY_HOME_ACTION_ORIGIN;
 const bind=process.env.OBSERVATORY_BIND_HOST||'127.0.0.1';
 if(!['127.0.0.1','0.0.0.0'].includes(bind)||(bind!=='127.0.0.1'&&(!publicOrigin||!proxyKey)))throw new Error('Non-loopback binding requires an HTTPS origin and proxy key file.');
-validateHomeConfiguration({publicOrigin,proxyKey,homeToken});
+validateHomeConfiguration({publicOrigin,proxyKey,homeToken,homeActionOrigin});
 const state=await prepareRuntimeDirectory(process.env.OBSERVATORY_DATA_DIR||join(homedir(),'.local','share','github-observatory'),root);
 const token=process.env.GITHUB_TOKEN_FILE?await readSecretFile(process.env.GITHUB_TOKEN_FILE):'';
 const keyPath=join(state,'unlock-key');
@@ -31,7 +32,7 @@ try{
  // stable SQLite lock also protects standalone initialization and test use.
  notifications=createNotifications({dbPath:join(state,'notifications.sqlite'),service:observatory});
  service=withNotifications(observatory,notifications);
- server=createServer({service,notifications,publicDir:join(root,'public'),unlockKey:key,publicOrigin,proxyKey,homeToken,logger:message=>console.error(message)});
+ server=createServer({service,notifications,publicDir:join(root,'public'),unlockKey:key,publicOrigin,proxyKey,homeToken,homeActionOrigin,logger:message=>console.error(message)});
 }catch(error){try{await notifications?.close();}finally{await observatory.close();}throw error;}
 let interval;
 const period=60*60*1000;

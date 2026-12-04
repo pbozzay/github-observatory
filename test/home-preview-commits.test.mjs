@@ -29,15 +29,17 @@ async function fixture(t) {
   for (const id of ['1', '2', '3']) {
     run.run(id, 'commits', 'ok', collectedAt, collectedAt, 'Synthetic successful collection');
     run.run(id, 'activity', 'ok', at, at, 'Newer unrelated activity');
+    run.run(id, 'merged_prs', 'ok', at, at, 'Synthetic successful PR collection');
   }
   db.prepare('INSERT INTO state VALUES(?,?)').run('updatedAt', at);
   const insert = (repo, key, type, date, title = 'Synthetic commit', author = 'viewer') => {
-    const id = `${repo}:${type}:${key}`, day = date.slice(0, 10);
+    const id = `${repo}:${type === 'commits' ? type : 'github_events'}:${key}`, day = date.slice(0, 10);
     const repository = repo === '1' ? 'viewer/sample' : repo === '2' ? 'other/shared' : 'viewer/paused';
-    const url = `https://github.com/${repository}/${type === 'commits' ? 'commit' : 'issues'}/${key}`;
+    const url = `https://github.com/${repository}${type === 'pushes' ? '' : `/${type === 'commits' ? 'commit' : 'issues'}/${key}`}`;
+    const metadata = type === 'commits' ? { sha: key } : type === 'issues' ? { number: Number(key) } : {};
     db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?,?)').run(id, repo, type, day, title, url, author);
     if (date.includes('T')) db.prepare('INSERT INTO event_context VALUES(?,?,?,?,?)').run(id, date, collectedAt, type,
-      JSON.stringify({ summary: 'SUMMARY_CANARY', metadata: { sha: key, body: 'RAW_CANARY' }, actor: { login: author, email: 'hidden@example.invalid' } }));
+      JSON.stringify({ summary: 'SUMMARY_CANARY', metadata: { ...metadata, body: 'RAW_CANARY' }, actor: { login: author, email: 'hidden@example.invalid' } }));
     return id;
   };
   for (let i = 1; i <= 9; i++) insert('1', String(i), i % 2 ? 'issues' : 'pushes', '2026-06-20T11:00:00.000Z', 'Newer noncommit');
@@ -84,6 +86,7 @@ test('commit activity filters in SQL before totals and pagination, preserving ti
 test('Home adds only five allowlisted actual commits, with independent collection freshness and preserved inbox state', async t => {
   const f = await fixture(t);
   let identities = 0, refreshes = 0, mutations = 0, activityReads = 0;
+  const queries = [];
   const notifications = createNotifications({ dbPath: join(f.root, 'inbox.sqlite'), now: () => new Date(at), service: {
     notificationContext: async () => { identities++; return { status: 'ready', viewer: 'viewer', repositories: [{ id: '1', owner: 'viewer', name: 'sample' }] }; },
     activity: () => ({ total: 7, hasMore: false, events: Array.from({ length: 7 }, (_, i) => ({
@@ -101,7 +104,12 @@ test('Home adds only five allowlisted actual commits, with independent collectio
   const version = db => db.prepare('PRAGMA data_version').get().data_version;
   const versions = [version(observer), version(inboxObserver)];
   const previewService = { ...f.service,
-    activity: query => { activityReads++; assert.deepEqual(query, { type: 'commits', range: 'all', offset: 0, limit: 5 }); return f.service.activity(query); },
+    activity: query => {
+      activityReads++; queries.push(query);
+      assert.deepEqual(query, activityReads % 2 ? { type: 'commits', range: 'all', offset: 0, limit: 5 }
+        : { type: 'recent', range: 'all', offset: 0, limit: 20 });
+      return f.service.activity(query);
+    },
     notificationContext: () => { identities++; throw new Error('Home must not check identity'); },
     sync: () => { mutations++; throw new Error('Home must not sync'); },
     discover: () => { mutations++; throw new Error('Home must not discover'); },
@@ -125,7 +133,14 @@ test('Home adds only five allowlisted actual commits, with independent collectio
     const { status, body, text } = await get();
     assert.equal(status, 200);
     assert.equal(body.schemaVersion, 1);
-    assert.deepEqual(Object.keys(body).sort(), ['commits', 'coverage', 'freshness', 'generatedAt', 'notifications', 'schemaVersion', 'status', 'summary']);
+    assert.deepEqual(Object.keys(body).sort(), ['activity', 'commits', 'coverage', 'freshness', 'generatedAt', 'notifications', 'schemaVersion', 'status', 'summary']);
+    assert.equal(body.activity.status, 'ready');
+    assert.equal(body.activity.total, 16); assert.equal(body.activity.items.length, 16); assert.equal(body.activity.hasMore, false);
+    assert.equal(body.activity.updatedAt, collectedAt); assert.equal(body.activity.coverage.complete, false);
+    assert.deepEqual(body.activity.sources, { commits: { status: 'ready', updatedAt: collectedAt },
+      merged_prs: { status: 'ready', updatedAt: at }, activity: { status: 'ready', updatedAt: at } });
+    assert.ok(body.activity.items.slice(0, 9).every(item => ['issues', 'pushes'].includes(item.type)));
+    assert.deepEqual(body.activity.items.slice(9).map(item => item.id), f.ids);
     assert.deepEqual(Object.keys(body.commits).sort(), ['coverage', 'hasMore', 'items', 'status', 'updatedAt']);
     assert.equal(body.commits.status, 'ready');
     assert.deepEqual(body.commits.items.map(item => item.id), f.ids.slice(0, 5));
@@ -147,7 +162,10 @@ test('Home adds only five allowlisted actual commits, with independent collectio
     assert.equal(body.notifications.hasMore, true);
     for (const canary of ['SUMMARY_CANARY', 'RAW_CANARY', 'hidden@example.invalid', 'Paused commit']) assert.ok(!text.includes(canary), canary);
   }
-  assert.equal(activityReads, 3);
+  assert.equal(activityReads, 6);
+  assert.deepEqual(queries, Array.from({ length: 3 }, () => [
+    { type: 'commits', range: 'all', offset: 0, limit: 5 }, { type: 'recent', range: 'all', offset: 0, limit: 20 },
+  ]).flat());
   assert.equal(f.providerCalls(), 0); assert.equal(identities, 1); assert.equal(refreshes, 0); assert.equal(mutations, 0);
   assert.deepEqual([version(observer), version(inboxObserver)], versions);
   assert.deepEqual(notifications.list({ unread: false }), inboxBefore, 'read timestamps and mutation snapshot must be unchanged');
