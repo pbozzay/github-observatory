@@ -22,16 +22,20 @@ const dashboard = () => ({ updatedAt: at, collecting: false, repos: [
 async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'observatory-home-'));
   let contexts = 0, activities = 0, mutations = 0, dashboardReads = 0;
+  const activityQueries = [];
   const service = {
     dashboard: range => { dashboardReads++; assert.equal(range, '30'); return (options.dashboard || dashboard)(); },
     notificationContext: async () => { contexts++; return { viewer: 'viewer', repositories: [{ id: '1', owner: 'viewer', name: 'repo' }], status: 'ready' }; },
     activity: query => {
-      activities++;
+      activities++; activityQueries.push(query);
       if (query?.type === 'commits') {
         assert.deepEqual(query, { type: 'commits', range: 'all', offset: 0, limit: 5 });
         return { events: [], total: 0, hasMore: false, status: 'ready', updatedAt: at };
       }
-      return { events: Array.from({ length: 12 }, (_, i) => ({ id: `github:${i}`, repositoryId: '1', repository: 'viewer/repo', type: 'issue_comment', metadata: { action: 'created', number: i + 1 }, source: 'github_events', date: new Date(Date.parse(at) - i * 1000).toISOString(), actor: { login: 'other' }, url: `https://github.com/viewer/repo/issues/${i + 1}` })), total: 12, hasMore: false };
+      if (query?.type === 'recent') assert.deepEqual(query, { type: 'recent', range: 'all', offset: 0, limit: 20 });
+      return { events: Array.from({ length: 12 }, (_, i) => ({ id: `1:github_events:${i}`, repositoryId: '1', repository: 'viewer/repo', type: 'issue_comment', title: `Issue ${i + 1}`, metadata: { action: 'created', number: i + 1 }, source: 'github_events', date: new Date(Date.parse(at) - i * 1000).toISOString(), actor: { login: 'other' }, author: 'other', url: `https://github.com/viewer/repo/issues/${i + 1}` })), total: 12, hasMore: false,
+        ...(query?.type === 'recent' ? { status: 'ready', updatedAt: at,
+          sources: Object.fromEntries(['commits', 'merged_prs', 'activity'].map(key => [key, { status: 'ready', updatedAt: at }])) } : {}) };
     },
     sync: async () => { mutations++; }, status: () => ({ collecting: false }),
     discover: async () => { mutations++; return {}; }, addWatch: async () => { mutations++; }, pauseWatch: async () => { mutations++; },
@@ -51,7 +55,7 @@ async function fixture(t, options = {}) {
       req.on('error', reject); req.end(body);
     });
   }
-  return { call, inbox, auth: { Authorization: `Bearer ${homeToken}` }, counters: () => ({ contexts, activities, mutations, dashboardReads }) };
+  return { call, inbox, auth: { Authorization: `Bearer ${homeToken}` }, counters: () => ({ contexts, activities, mutations, dashboardReads }), activityQueries };
 }
 
 test('dedicated token reads bounded cached home preview directly without proxy key or session', async t => {
@@ -64,6 +68,15 @@ test('dedicated token reads bounded cached home preview directly without proxy k
   assert.equal(response.body.schemaVersion, 1);
   assert.ok(Number.isFinite(Date.parse(response.body.generatedAt)));
   assert.equal(response.body.status, 'ready');
+  assert.equal(response.body.activity.status, 'ready');
+  assert.equal(response.body.activity.total, 12); assert.equal(response.body.activity.items.length, 12);
+  assert.equal(response.body.activity.hasMore, false); assert.equal(response.body.activity.updatedAt, at);
+  assert.equal(response.body.activity.coverage.complete, false);
+  assert.deepEqual(response.body.activity.sources, {
+    commits: { status: 'ready', updatedAt: at }, merged_prs: { status: 'ready', updatedAt: at }, activity: { status: 'ready', updatedAt: at },
+  });
+  assert.deepEqual(response.body.activity.items.map(item => item.id), Array.from({ length: 12 }, (_, i) => `1:github_events:${i}`));
+  assert.ok(response.body.activity.items.every(item => item.type === 'issue_comment' && item.author === 'other'));
   assert.equal(response.body.summary.repositories, 2);
   assert.deepEqual(response.body.summary.metrics.map(({ key, value }) => ({ key, value })), [
     { key: 'stars', value: 7 }, { key: 'openIssues', value: 3 }, { key: 'commits30d', value: 7 },
@@ -81,7 +94,10 @@ test('dedicated token reads bounded cached home preview directly without proxy k
   assert.deepEqual(Object.keys(response.body.notifications.items[0]).sort(), ['actor', 'id', 'occurredAt', 'readAt', 'repository', 'title', 'type', 'unread', 'url']);
   assert.ok(!response.text.includes(homeToken)); assert.ok(!response.text.includes(proxyKey));
   assert.deepEqual(f.inbox.list(), inboxBefore);
-  assert.deepEqual(f.counters(), { ...before, dashboardReads: before.dashboardReads + 1, activities: before.activities + 1 });
+  assert.deepEqual(f.counters(), { ...before, dashboardReads: before.dashboardReads + 1, activities: before.activities + 2 });
+  assert.deepEqual(f.activityQueries.slice(before.activities), [
+    { type: 'commits', range: 'all', offset: 0, limit: 5 }, { type: 'recent', range: 'all', offset: 0, limit: 20 },
+  ]);
 });
 
 test('latest five include read entries, retain inbox order and preserve the full unread count', async t => {

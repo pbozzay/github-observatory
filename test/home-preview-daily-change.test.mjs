@@ -189,11 +189,16 @@ test('daily metadata reads the one existing dashboard only and never mutates sna
   const freeze = object => { Object.values(object).filter(value => value && typeof value === 'object').forEach(freeze); Object.freeze(object); };
   freeze(snapshot);
   let dashboards = 0, inboxes = 0, activities = 0, unexpected = 0;
+  const updatedAt = today + 'T11:00:00.000Z';
+  const sources = Object.fromEntries(['commits', 'merged_prs', 'activity'].map(key => [key, { status: 'ready', updatedAt }]));
+  const queries = [];
   const forbidden = () => { unexpected++; assert.fail('unexpected collector or external action'); };
   const service = new Proxy({ dashboard: range => { dashboards++; assert.equal(range, '30'); return snapshot; },
     activity: query => {
-      activities++; assert.deepEqual(query, { type: 'commits', range: 'all', offset: 0, limit: 5 });
-      return { events: [], total: 0, hasMore: false, status: 'ready', updatedAt: null };
+      activities++; queries.push(query);
+      assert.deepEqual(query, activities === 1 ? { type: 'commits', range: 'all', offset: 0, limit: 5 }
+        : { type: 'recent', range: 'all', offset: 0, limit: 20 });
+      return { events: [], total: 0, hasMore: false, status: 'ready', updatedAt, ...(query.type === 'recent' ? { sources } : {}) };
     } }, {
     get: (target, key) => key in target ? target[key] : forbidden,
   });
@@ -204,9 +209,14 @@ test('daily metadata reads the one existing dashboard only and never mutates sna
   const result = homePreview({ service, notifications, now: () => now });
   assert.equal(dashboards, 1);
   assert.equal(inboxes, 1);
-  assert.equal(activities, 1);
+  assert.equal(activities, 2);
+  assert.deepEqual(queries, [{ type: 'commits', range: 'all', offset: 0, limit: 5 }, { type: 'recent', range: 'all', offset: 0, limit: 20 }]);
   assert.equal(unexpected, 0);
   assert.equal(result.commits.status, 'ready');
+  assert.equal(result.activity.status, 'ready');
+  assert.equal(result.activity.updatedAt, updatedAt); assert.equal(result.activity.total, 0);
+  assert.equal(result.activity.hasMore, false); assert.equal(result.activity.coverage.complete, false);
+  assert.deepEqual(result.activity.sources, sources);
   assert.deepEqual(snapshot, before);
   assert.equal(result.notifications.unreadCount, 0);
   result.summary.metrics.forEach(m => assert.equal(m.dailyChange.value, 3));

@@ -4,6 +4,7 @@ import { readFileSync, readdirSync, lstatSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { notificationQuery, unavailableNotifications } from './notifications.mjs';
 import { homePreview } from './home-preview.mjs';
+import { validateHomeActionOrigin, withHomeReadActions, validHomeReadAction } from './home-actions.mjs';
 
 const MIME={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.ico':'image/x-icon'};
 const safeEqual=(a,b)=>timingSafeEqual(createHash('sha256').update(String(a)).digest(),createHash('sha256').update(String(b)).digest());
@@ -31,14 +32,15 @@ export function validateProxyConfiguration({publicOrigin,proxyKey}={}){
  return external;
 }
 
-export function validateHomeConfiguration({publicOrigin,proxyKey,homeToken}={}){
+export function validateHomeConfiguration({publicOrigin,proxyKey,homeToken,homeActionOrigin}={}){
  const external=validateProxyConfiguration({publicOrigin,proxyKey});
  if(homeToken!==undefined&&(!external||typeof homeToken!=='string'||!/^[A-Za-z0-9_-]{32,128}$/.test(homeToken)||safeEqual(homeToken,proxyKey)))throw new Error('Home integration requires an HTTPS public origin and a distinct strong integration token.');
+ validateHomeActionOrigin(homeActionOrigin,homeToken);
  return external;
 }
 
-export function createServer({service,notifications,publicDir,unlockKey,publicOrigin,proxyKey,homeToken,logger=()=>{},now=()=>Date.now()}){
- const external=validateHomeConfiguration({publicOrigin,proxyKey,homeToken});
+export function createServer({service,notifications,publicDir,unlockKey,publicOrigin,proxyKey,homeToken,homeActionOrigin,logger=()=>{},now=()=>Date.now()}){
+ const external=validateHomeConfiguration({publicOrigin,proxyKey,homeToken,homeActionOrigin});
  if(typeof unlockKey!=='string'||!unlockKey)throw new Error('Local unlock key required.');
  if(homeToken!==undefined&&safeEqual(homeToken,unlockKey))throw new Error('Home integration token must differ from the unlock key.');
  const files=publicFiles(publicDir),sessions=new Map();let failures=[];let syncing=false;
@@ -62,7 +64,22 @@ export function createServer({service,notifications,publicDir,unlockKey,publicOr
    const homeRead=homeToken!==undefined&&req.method==='GET'&&req.url==='/api/home-preview'&&host===external.host&&typeof req.headers.authorization==='string'&&safeEqual(req.headers.authorization,`Bearer ${homeToken}`);
    if(homeRead){
     if(req.headers.origin&&req.headers.origin!==external.origin)throw problem(403,'Request not permitted.');
-    send(200,homePreview({service,notifications,now}));return;
+    const time=now();
+    send(200,withHomeReadActions(homePreview({service,notifications,now:()=>time}),{key:homeToken,origin:homeActionOrigin,now:time}));return;
+   }
+   // Separate, opt-in capability route. A read bearer alone cannot mutate.
+   // Home's authenticated same-origin proxy forwards this exact path; native
+   // Homepage customapi is read-only and must not be abused as a GET mutation.
+   if(homeActionOrigin&&req.method==='POST'&&req.url==='/api/home-notifications/read'&&host===external.host){
+    if(req.headers.origin!==homeActionOrigin||(req.headers['sec-fetch-site']!==undefined&&req.headers['sec-fetch-site']!=='same-origin'))throw problem(403,'Request not permitted.');
+    const body=await jsonBody(req);
+    if(Object.keys(body).length!==2||!Object.hasOwn(body,'id')||!Object.hasOwn(body,'readToken'))throw problem(400,'Invalid notification request.');
+    if(!validHomeReadAction(body,{key:homeToken,origin:homeActionOrigin,now:now()}))throw problem(403,'Read action expired or invalid. Refresh the preview.');
+    if(!notifications)throw problem(503,'Notifications are not configured.');
+    notifications.markRead({id:body.id});
+    const state=notifications.readState({id:body.id});
+    if(!state?.readAt)throw problem(503,'Read state could not be verified. Refresh the preview.');
+    send(200,{ok:true,...state});return;
    }
    const trustedProxy=Boolean(external&&host===external.host&&typeof req.headers['x-observatory-proxy-key']==='string'&&safeEqual(req.headers['x-observatory-proxy-key'],proxyKey));
    if(external?!trustedProxy:!validHosts.has(host))throw problem(403,'Request not permitted.');

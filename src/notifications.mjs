@@ -112,6 +112,13 @@ export function createNotifications({ dbPath, service, now = () => new Date(), m
     const items = db.prepare(`SELECT n.* ${filtered} ORDER BY n.occurred_at DESC,n.seq DESC LIMIT ? OFFSET ?`).all(viewer(), limit, offset).map(row => ({ id: row.id, repositoryId: row.repository_id, repository: row.repository, type: row.type, title: row.title, url: row.url, actor: { login: row.actor }, occurredAt: row.occurred_at, readAt: row.read_at }));
     return { items, total, unreadCount, offset, limit, hasMore: offset < total - items.length, snapshot: highwater(), coverage: { complete: false, label }, status, updatedAt: get('updatedAt') || null };
   }
+  function readState({ id } = {}) {
+    ensureOpen();
+    if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw fail('Invalid notification ID.');
+    const row = db.prepare(`SELECT n.id,n.read_at ${scope} AND n.id=?`).get(viewer(), id);
+    if (!row) throw fail('Notification not found.', 404);
+    return { id: row.id, readAt: row.read_at };
+  }
   function markRead({ id } = {}) {
     ensureOpen();
     if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw fail('Invalid notification ID.');
@@ -221,7 +228,7 @@ export function createNotifications({ dbPath, service, now = () => new Date(), m
     }
     return closePromise;
   }
-  return { list, markRead, markAllRead, refresh, close, hideRepository };
+  return { list, readState, markRead, markAllRead, refresh, close, hideRepository };
 }
 
 /** Route initial/hourly/manual collection through one existing lifecycle. */

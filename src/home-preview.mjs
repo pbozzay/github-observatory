@@ -1,7 +1,7 @@
 // Read-only, bounded projection of existing application-owned snapshots.
 // This module must never call sync, discovery, notificationContext or refresh.
 import { aggregate, chartView, historyNote, presentRepository } from '../public/metrics.js';
-import { activityText } from './data.mjs';
+import { activityText, RECENT_ACTIVITY_TYPES } from './data.mjs';
 
 const METRICS = [
   ['stars', 'stars', 'Stars', 'Latest retained balances'],
@@ -132,6 +132,70 @@ function commitsOf(service) {
   }
 }
 
+function recentItem(item, now) {
+  const id = typeof item?.id === 'string' && item.id.length <= 128 ? /^([1-9]\d*):(commits|merged_prs|github_events):([^:]+)$/.exec(item.id) : null;
+  if (!id || /\s/.test(item.id) || id[1] !== item.repositoryId || !RECENT_ACTIVITY_TYPES.includes(item.type) ||
+    typeof item.repository !== 'string' || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,100}$/.test(item.repository) ||
+    /\s/.test(item.repository) ||
+    ['.', '..'].includes(item.repository.split('/')[1]) || typeof item.url !== 'string' || item.url.length > 500) throw new Error();
+  const day = typeof item.date === 'string' ? item.date.slice(0, 10) : '';
+  const validDay = /^\d{4}-\d{2}-\d{2}$/.test(day) && timestamp(day)?.slice(0, 10) === day;
+  const occurredAt = validDay && item.date === day ? day : validDay && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(item.date) && !/\s/.test(item.date) ? timestamp(item.date) : null;
+  if (!occurredAt || Date.parse(occurredAt) > now) throw new Error();
+  const web = `https://github.com/${item.repository}`, meta = item.metadata ?? {};
+  const positive = value => Number.isSafeInteger(value) && value > 0;
+  let validURL = false;
+  if (item.type === 'commits') {
+    validURL = id[2] === 'commits' && /^[a-fA-F0-9]{1,64}$/.test(id[3]) && item.url === `${web}/commit/${id[3]}`;
+  } else if (item.type === 'merged_prs') {
+    validURL = id[2] === 'merged_prs' && /^[1-9]\d*$/.test(id[3]) && positive(Number(id[3])) &&
+      item.url === `${web}/pull/${id[3]}` && (meta.number === undefined || meta.number === Number(id[3]));
+  } else if (id[2] === 'github_events' && /^\d{1,40}$/.test(id[3])) {
+    if (item.type === 'pushes') validURL = item.url === web;
+    else if (item.type === 'commit_comment') validURL = meta.sha === undefined ? item.url === web
+      : typeof meta.sha === 'string' && /^[a-fA-F0-9]{1,64}$/.test(meta.sha) && item.url === `${web}/commit/${meta.sha}`;
+    else if (meta.number === undefined) validURL = item.url === web;
+    else if (positive(meta.number)) {
+      const sections = item.type.startsWith('discussion') ? ['discussions'] : item.type === 'issue_comment' ? ['issues', 'pull']
+        : item.type === 'issues' ? ['issues'] : ['pull'];
+      const fragment = { issue_comment: 'issuecomment-', pull_request_review_comment: 'discussion_r', discussion_comment: 'discussioncomment-' }[item.type];
+      validURL = sections.some(section => item.url === `${web}/${section}/${meta.number}` ||
+        fragment && positive(meta.commentId) && item.url === `${web}/${section}/${meta.number}#${fragment}${meta.commentId}`);
+    }
+  }
+  if (!validURL) throw new Error();
+  const title = activityText(item.title);
+  return { id: item.id, type: item.type, title: item.type === 'commits' && (!title || /^Commit [a-fA-F0-9]{1,64}$/.test(title))
+    ? 'Commit (title unavailable)' : title || 'Repository activity', repository: item.repository, url: item.url,
+    author: activityText(item.author, 100) || null, occurredAt };
+}
+
+function activityOf(service, now) {
+  try {
+    const feed = service.activity({ type: 'recent', range: 'all', offset: 0, limit: 20 });
+    if (!Array.isArray(feed?.events) || count(feed.total) === null || feed.events.length !== Math.min(feed.total, 20) ||
+      feed.hasMore !== (feed.total > 20) || !['ready', 'partial'].includes(feed.status)) throw new Error();
+    const items = feed.events.map(item => recentItem(item, now));
+    if (new Set(items.map(item => item.id)).size !== items.length) throw new Error();
+    const sources = Object.fromEntries(['commits', 'merged_prs', 'activity'].map(key => {
+      const source = feed.sources?.[key];
+      const updatedAt = timestamp(source?.updatedAt);
+      if (!['ready', 'partial'].includes(source?.status) ||
+        (source.updatedAt !== null && (!updatedAt || updatedAt !== source.updatedAt || Date.parse(updatedAt) > now))) throw new Error();
+      return [key, { status: source.status, updatedAt }];
+    }));
+    const observed = Object.values(sources).map(source => source.updatedAt);
+    const updatedAt = observed.every(Boolean) ? observed.sort()[0] : null;
+    const status = Object.values(sources).every(source => source.status === 'ready') ? 'ready' : 'partial';
+    if (feed.status !== status || feed.updatedAt !== updatedAt) throw new Error();
+    return { status, items, total: feed.total, hasMore: feed.hasMore, updatedAt, sources,
+      coverage: { complete: false, label: text(feed.coverage?.label, 700) || 'Retained activity only; provider limits, delays and collection gaps apply. Not synced GitHub subscriptions.' } };
+  } catch {
+    return { status: 'error', items: [], total: null, hasMore: null, updatedAt: null, sources: null,
+      coverage: { complete: false, label: 'Retained activity unavailable; full GitHub coverage is not guaranteed.' } };
+  }
+}
+
 export function homePreview({ service, notifications, now = Date.now }) {
   const instant = new Date(now()), generatedAt = instant.toISOString();
   const date = generatedAt.slice(0, 10);
@@ -139,7 +203,8 @@ export function homePreview({ service, notifications, now = Date.now }) {
   const { summary, coverage, freshness, status: summaryStatus } = summaryOf(service, { time: instant.getTime(), date, previousDate });
   const inbox = inboxOf(notifications);
   const commits = commitsOf(service);
-  const states = [summaryStatus, inbox.status, commits.status];
+  const activity = activityOf(service, instant.getTime());
+  const states = [summaryStatus, inbox.status, commits.status, activity.status];
   const status = states.includes('error') ? 'error' : states.every(state => state === 'ready') ? 'ready' : 'partial';
-  return { schemaVersion: 1, generatedAt, status, summary, freshness, coverage, notifications: inbox, commits };
+  return { schemaVersion: 1, generatedAt, status, summary, freshness, coverage, notifications: inbox, commits, activity };
 }
